@@ -1585,6 +1585,67 @@ def _verify_schema(expected_fields: Dict[str, Type[pyi_types.IcebergType]]) -> N
         )
 
 
+@pytest.mark.parametrize(
+    "mode, write_kwargs",
+    [
+        pytest.param("append", {}, id="append"),
+        pytest.param("overwrite", {}, id="overwrite"),
+        pytest.param(
+            "upsert", {"upsert_kwargs": {"join_cols": ["col_a"]}}, id="upsert"
+        ),
+    ],
+)
+def test_write_iceberg_all_null_existing_column(
+    ray_start_regular_shared, clean_table, mode, write_kwargs
+):
+    from ray.data import SaveMode
+
+    catalog, _ = clean_table
+    block = pa.table(
+        {
+            "col_a": pa.array([1, 2], type=pa.int32()),
+            "col_b": pa.nulls(2),
+            "col_c": pa.array([3, 3], type=pa.int32()),
+        }
+    )
+    ray.data.from_arrow(block).write_iceberg(
+        f"{_DB_NAME}.{_TABLE_NAME}",
+        catalog_kwargs=_CATALOG_KWARGS.copy(),
+        mode=SaveMode(mode),
+        **write_kwargs,
+    )
+    table = catalog.load_table(f"{_DB_NAME}.{_TABLE_NAME}")
+    assert table.schema().find_field("col_b").field_type == pyi_types.StringType()
+    assert table.scan().to_arrow().sort_by("col_a").to_pylist() == block.to_pylist()
+
+
+def test_write_iceberg_all_null_column_in_later_block(
+    ray_start_regular_shared, clean_table
+):
+    catalog, _ = clean_table
+    typed_block = pa.table(
+        {
+            "col_a": pa.array([1], type=pa.int32()),
+            "col_b": ["one"],
+            "col_c": pa.array([3], type=pa.int32()),
+        }
+    )
+    null_block = pa.table(
+        {
+            "col_a": pa.array([2], type=pa.int32()),
+            "col_b": pa.nulls(1),
+            "col_c": pa.array([3], type=pa.int32()),
+        }
+    )
+    ray.data.from_arrow([typed_block, null_block]).write_iceberg(
+        f"{_DB_NAME}.{_TABLE_NAME}", catalog_kwargs=_CATALOG_KWARGS.copy()
+    )
+    table = catalog.load_table(f"{_DB_NAME}.{_TABLE_NAME}")
+    assert table.scan().to_arrow().sort_by("col_a").to_pylist() == (
+        typed_block.to_pylist() + null_block.to_pylist()
+    )
+
+
 class TestSchemaEvolution:
     """Test schema evolution during writes."""
 

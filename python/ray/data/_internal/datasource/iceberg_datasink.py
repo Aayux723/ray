@@ -924,6 +924,31 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         update.union_by_name(new_schema)
         self._preserve_identifier_field_requirements(update, table_schema)
 
+    def _resolve_null_column_types(self, schema: "pa.Schema") -> "pa.Schema":
+        """Use an existing column's type when Arrow inferred only nulls.
+
+        Iceberg formats before v3 cannot represent Arrow's null type. Leave
+        unknown columns untouched so PyIceberg still rejects an untyped new
+        column rather than guessing its type.
+        """
+        import pyarrow as pa
+
+        if self._table_metadata.format_version >= 3 or not any(
+            pa.types.is_null(field.type) for field in schema
+        ):
+            return schema
+
+        table_schema = self._table_metadata.schema().as_arrow()
+        return pa.schema(
+            [
+                field.with_type(table_schema.field(field.name).type)
+                if pa.types.is_null(field.type) and field.name in table_schema.names
+                else field
+                for field in schema
+            ],
+            metadata=schema.metadata,
+        )
+
     def on_write_start(self, schema: Optional["pa.Schema"] = None) -> None:
         """Initialize table for writing and create a shared write UUID.
 
@@ -938,6 +963,7 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         # Evolve schema BEFORE any files are written
         # This prevents PyIceberg name mapping errors when incoming data has new columns
         if schema is not None:
+            schema = self._resolve_null_column_types(schema)
             table_schema = self._table.metadata.schema()
 
             def _update_schema():
@@ -991,6 +1017,9 @@ class IcebergDatasink(Datasink[IcebergWriteResult]):
         for block in blocks:
             pa_table = BlockAccessor.for_block(block).to_arrow()
             if pa_table.num_rows > 0:
+                schema = self._resolve_null_column_types(pa_table.schema)
+                if not schema.equals(pa_table.schema):
+                    pa_table = pa_table.cast(schema)
                 block_schemas.append(pa_table.schema)
 
                 # Fold this block's join keys into the running per-column bounds. Only
